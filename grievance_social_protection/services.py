@@ -8,7 +8,6 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError, PermissionDenied, ObjectDoesNotExist
 from django.core.mail import send_mail, BadHeaderError
 from django.db import transaction
-from django.db.models import F
 from django.template import loader
 
 from core.code_generation import generate_unique_year_code
@@ -816,8 +815,8 @@ class TicketService(BaseService):
         A reconciled benefit is a confirmed payment. Group benefits are paid to
         the household's PRIMARY recipient, so a grievance by any household
         member uses that recipient's payment status. The status is scoped to
-        the selected programme's payrolls and uses the latest benefit there;
-        payment in an unrelated programme must not show as paid.
+        the selected programme's payrolls; a reconciled benefit in any payment
+        cycle counts as paid.
         """
         reporter_type = obj_data.get('reporter_type')
         reporter_id = obj_data.get('reporter_id')
@@ -829,8 +828,9 @@ class TicketService(BaseService):
             return
 
         holder = None
+        enrollment = None
         try:
-            holder, _ = _resolve_reporter_enrolment(
+            holder, enrollment = _resolve_reporter_enrolment(
                 reporter_type,
                 reporter_id,
                 project_id=obj_data.get('reporter_project_id'),
@@ -845,36 +845,35 @@ class TicketService(BaseService):
             primary_recipient_ids = holder.group.groupindividuals.filter(
                 is_deleted=False,
                 recipient_type='PRIMARY',
+                individual__is_deleted=False,
             ).values_list('individual_id', flat=True)
-            recipient_ids = list(primary_recipient_ids) or recipient_ids
+            recipient_ids = list(primary_recipient_ids)
 
         try:
             from payroll.models import BenefitConsumptionStatus
 
             payroll_benefit_model = apps.get_model('payroll', 'PayrollBenefitConsumption')
-            benefit_plan_id = getattr(holder, 'benefit_plan_id', None)
-            latest_benefit_link = None
+            benefit_plan_id = (
+                getattr(getattr(enrollment, 'project', None), 'benefit_plan_id', None)
+                or getattr(holder, 'benefit_plan_id', None)
+            )
             if benefit_plan_id:
-                latest_benefit_link = payroll_benefit_model.objects.filter(
+                paid = payroll_benefit_model.objects.filter(
                     is_deleted=False,
                     benefit__individual_id__in=recipient_ids,
                     benefit__is_deleted=False,
+                    benefit__status=BenefitConsumptionStatus.RECONCILED,
                     payroll__is_deleted=False,
                     payroll__payment_plan__benefit_plan_id=str(benefit_plan_id),
-                ).select_related('benefit').order_by(
-                    F('benefit__date_due').desc(nulls_last=True),
-                    '-benefit__date_created',
-                ).first()
-            paid = bool(
-                latest_benefit_link
-                and latest_benefit_link.benefit.status == BenefitConsumptionStatus.RECONCILED
-            )
+                ).exists()
+            else:
+                paid = False
         except (ImportError, LookupError):
             # Payroll is optional in some deployments; do not block intake.
             paid = False
 
         json_ext = dict(obj_data.get('json_ext') or {})
-        json_ext['paid'] = 'YES' if paid else 'NO'
+        json_ext['paid'] = 'Yes' if paid else 'No'
         obj_data['json_ext'] = json_ext
 
     def _apply_derived_project_fields(self, obj_data):
@@ -906,10 +905,8 @@ class TicketService(BaseService):
             return
 
         json_ext = dict(obj_data.get('json_ext') or {})
-        if holder is not None:
-            json_ext['project_name'] = holder.benefit_plan.name
-
         if enrollment is not None:
+            json_ext['project_name'] = enrollment.project.name
             json_ext['days_worked'] = _count_enrollment_days_worked(enrollment)
             if enrollment.project and enrollment.project.hotspot_id:
                 json_ext['hotspot_name'] = enrollment.project.hotspot.name

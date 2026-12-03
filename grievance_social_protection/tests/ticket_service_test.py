@@ -598,8 +598,12 @@ class TicketDerivedProjectFieldsTest(TestCase):
         individual = create_test_individual(self.user)
         group = Group(code=f'HH{individual.id.hex[:6]}')
         group.save(username=self.user.username)
-        GroupIndividual(individual_id=individual.id, group_id=group.id, role='HEAD') \
-            .save(username=self.user.username)
+        GroupIndividual(
+            individual_id=individual.id,
+            group_id=group.id,
+            role='HEAD',
+            recipient_type=GroupIndividual.RecipientType.PRIMARY,
+        ).save(username=self.user.username)
         group_beneficiary = GroupBeneficiary(
             group=group, benefit_plan=self.group_plan, status=BeneficiaryStatus.ACTIVE)
         group_beneficiary.save(user=self.user)
@@ -671,7 +675,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         })
         self.assertTrue(result.get('success', False), result.get('detail', "No details provided"))
         ticket = Ticket.objects.get(uuid=result['data']['uuid'])
-        self.assertEqual(ticket.json_ext.get('project_name'), 'Test Cash Transfer')
+        self.assertNotIn('project_name', ticket.json_ext or {})
 
     def test_individual_without_beneficiary_no_error(self):
         individual = create_test_individual(self.user)
@@ -736,7 +740,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         self.assertEqual(ticket.json_ext.get('days_worked'), 0)
 
     def test_group_member_reporter_yields_project_name(self):
-        individual, _, _ = self._enrolled_household_member()
+        individual, _, enrollment = self._enrolled_household_member(with_time_entries=())
         result = self.service.create({
             "category": "Default",
             "title": "Group member project name",
@@ -746,7 +750,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         })
         self.assertTrue(result.get('success', False), result.get('detail', "No details provided"))
         ticket = Ticket.objects.get(uuid=result['data']['uuid'])
-        self.assertEqual(ticket.json_ext.get('project_name'), 'PWP Phase 3')
+        self.assertEqual(ticket.json_ext.get('project_name'), enrollment.project.name)
 
     def test_group_member_reporter_yields_days_worked(self):
         # 3 worked days (percent_complete > 0), 1 absent day (0%) that must not count.
@@ -795,7 +799,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         before = Ticket.objects.count()
         preview = self.service.preview_reporter_derived_fields('individual', str(individual.id))
         self.assertEqual(Ticket.objects.count(), before)
-        self.assertEqual(preview.get('project_name'), 'PWP Phase 3')
+        self.assertEqual(preview.get('project_name'), 'PWP Phase 3 Project')
         self.assertEqual(preview.get('days_worked'), 2)
         self.assertEqual(preview.get('hotspot_name'), 'PWP Hotspot')
 
@@ -811,7 +815,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         )
 
         preview = self.service.preview_reporter_derived_fields('individual', str(individual.id))
-        self.assertEqual(preview.get('paid'), 'YES')
+        self.assertEqual(preview.get('paid'), 'Yes')
 
         result = self.service.create({
             'category': 'Default',
@@ -822,7 +826,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         })
         self.assertTrue(result.get('success', False), result.get('detail', 'No details provided'))
         ticket = Ticket.objects.get(uuid=result['data']['uuid'])
-        self.assertEqual(ticket.json_ext.get('paid'), 'YES')
+        self.assertEqual(ticket.json_ext.get('paid'), 'Yes')
 
     def test_unreconciled_payment_yields_no(self):
         individual = create_test_individual(self.user)
@@ -836,9 +840,9 @@ class TicketDerivedProjectFieldsTest(TestCase):
         )
 
         preview = self.service.preview_reporter_derived_fields('individual', str(individual.id))
-        self.assertEqual(preview.get('paid'), 'NO')
+        self.assertEqual(preview.get('paid'), 'No')
 
-    def test_paid_status_uses_latest_benefit_in_selected_programme(self):
+    def test_paid_status_uses_any_reconciled_benefit_in_selected_programme(self):
         individual = create_test_individual(self.user)
         Beneficiary(
             individual=individual, benefit_plan=self.benefit_plan,
@@ -855,7 +859,7 @@ class TicketDerivedProjectFieldsTest(TestCase):
         )
         self.assertEqual(
             self.service.preview_reporter_derived_fields('individual', str(individual.id)).get('paid'),
-            'NO',
+            'No',
         )
 
         self._create_programme_benefit(
@@ -864,8 +868,43 @@ class TicketDerivedProjectFieldsTest(TestCase):
         )
         self.assertEqual(
             self.service.preview_reporter_derived_fields('individual', str(individual.id)).get('paid'),
-            'YES',
+            'Yes',
         )
+
+        self._create_programme_benefit(
+            individual, self.benefit_plan,
+            BenefitConsumptionStatus.ACCEPTED, date(2026, 5, 1),
+        )
+        self.assertEqual(
+            self.service.preview_reporter_derived_fields('individual', str(individual.id)).get('paid'),
+            'Yes',
+        )
+
+    def test_group_paid_status_uses_household_primary_recipient(self):
+        primary_recipient, group_beneficiary, enrollment = self._enrolled_household_member(
+            with_time_entries=(),
+        )
+        complainant = create_test_individual(self.user)
+        GroupIndividual(
+            individual_id=complainant.id,
+            group_id=group_beneficiary.group_id,
+            role=GroupIndividual.Role.SPOUSE,
+            recipient_type=GroupIndividual.RecipientType.SECONDARY,
+        ).save(username=self.user.username)
+        self._create_programme_benefit(
+            primary_recipient,
+            self.group_plan,
+            BenefitConsumptionStatus.RECONCILED,
+            date(2026, 1, 1),
+        )
+
+        preview = self.service.preview_reporter_derived_fields(
+            'individual',
+            str(complainant.id),
+            str(enrollment.project_id),
+            str(group_beneficiary.id),
+        )
+        self.assertEqual(preview.get('paid'), 'Yes')
 
     def test_preview_reporter_derived_fields_unknown_reporter_returns_empty(self):
         self.assertEqual(self.service.preview_reporter_derived_fields('individual', '0' * 32), {})
@@ -967,7 +1006,7 @@ class TicketReporterEnrolmentContextTest(TestCase):
         gb, _ = self._enrol_in_household(individual, project, worked_days=4)
 
         ext = self._create_with_context(individual, project=project, group_beneficiary=gb)
-        self.assertEqual(ext.get('project_name'), 'PWP Group Plan')
+        self.assertEqual(ext.get('project_name'), project.name)
         self.assertEqual(ext.get('hotspot_name'), 'Group Hotspot')
         self.assertEqual(ext.get('days_worked'), 4)
 
@@ -1004,7 +1043,7 @@ class TicketReporterEnrolmentContextTest(TestCase):
         # no context -> the deleted beneficiary must not win; the live group
         # enrolment is used instead
         ext = self._create_with_context(individual)
-        self.assertEqual(ext.get('project_name'), 'PWP Group Plan')
+        self.assertEqual(ext.get('project_name'), project.name)
         self.assertEqual(ext.get('days_worked'), 2)
 
     def test_preview_honours_project_context(self):
@@ -1016,6 +1055,7 @@ class TicketReporterEnrolmentContextTest(TestCase):
 
         preview = self.service.preview_reporter_derived_fields(
             'individual', str(individual.id), str(project_b.id))
+        self.assertEqual(preview.get('project_name'), project_b.name)
         self.assertEqual(preview.get('hotspot_name'), 'Prev Hotspot B')
         self.assertEqual(preview.get('days_worked'), 1)
 
