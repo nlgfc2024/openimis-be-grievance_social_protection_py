@@ -391,8 +391,9 @@ set. Without the hints, the reporter's first non-deleted enrolment is used
 (individual `Beneficiary` → group `GroupBeneficiary` fallback). Deleted
 beneficiary, group-beneficiary, membership and enrolment rows are excluded
 throughout. This runs as the ticket service, not the requesting user, so it needs
-no extra rights, but `social_protection`, `project_social_protection`, and
-`payroll` must be installed. Missing project data is skipped silently.
+no extra rights. `social_protection` and `project_social_protection` provide the
+enrolment context; the `payroll` integration is optional. When payroll is not
+installed, `paid` is returned as `No`. Missing project data is skipped silently.
 
 The `grievanceReporterDerivedFields(reporterType, reporterId, projectId,
 groupBeneficiaryId)` query returns the same `json_ext` **without persisting
