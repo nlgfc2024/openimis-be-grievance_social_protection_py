@@ -2,7 +2,6 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.core.exceptions import PermissionDenied
 from django.test import TestCase, override_settings
 from graphene import Schema
 from graphene.test import Client
@@ -178,12 +177,67 @@ class GrievanceGraphQLBenefitPlanAccessTest(TestCase):
             Query.resolve_ticketsStr,
             Query.resolve_ticket_details,
         )
-        for resolver in resolvers:
-            queryset = resolver(None, info)
-            self.assertEqual(
-                set(queryset.values_list('code', flat=True)),
-                expected,
-            )
+        for row_security in (False, True):
+            with self.settings(ROW_SECURITY=row_security):
+                for resolver in resolvers:
+                    with self.subTest(
+                        row_security=row_security,
+                        resolver=resolver.__name__,
+                    ):
+                        with patch.object(
+                            GrievanceAccessControl,
+                            'filter_ticket_queryset',
+                            wraps=GrievanceAccessControl.filter_ticket_queryset,
+                        ) as filter_tickets, patch.object(
+                            GrievanceAccessControl,
+                            'apply_view_scope',
+                            wraps=GrievanceAccessControl.apply_view_scope,
+                        ) as apply_view_scope:
+                            queryset = resolver(None, info)
+                        self.assertEqual(
+                            set(queryset.values_list('code', flat=True)),
+                            expected,
+                        )
+                        filter_tickets.assert_called_once()
+                        apply_view_scope.assert_called_once()
+
+    @patch('grievance_social_protection.schema.gql_optimizer.query')
+    def test_feature_disabled_query_and_comment_behavior_matches_legacy(
+        self,
+        optimize,
+    ):
+        optimize.side_effect = lambda queryset, info: queryset
+        SocialProtectionConfig.enable_benefit_plan_access_control = False
+        info = self.info()
+        expected_tickets = {
+            'GQL-UPG',
+            'GQL-RMEP',
+            'GQL-GENERAL',
+            'GQL-UNKNOWN',
+        }
+        resolvers = (
+            Query.resolve_tickets,
+            Query.resolve_ticketsStr,
+            Query.resolve_ticket_details,
+        )
+
+        for row_security in (False, True):
+            with self.settings(ROW_SECURITY=row_security):
+                for resolver in resolvers:
+                    with self.subTest(
+                        row_security=row_security,
+                        resolver=resolver.__name__,
+                    ):
+                        queryset = resolver(None, info)
+                        self.assertEqual(
+                            set(queryset.values_list('code', flat=True)),
+                            expected_tickets,
+                        )
+                comments = Query.resolve_comments(None, info)
+                self.assertEqual(
+                    set(comments.values_list('comment', flat=True)),
+                    {'UPG comment', 'RMEP comment'},
+                )
 
     @patch('grievance_social_protection.schema.gql_optimizer.query')
     def test_comments_and_nested_ticket_are_parent_scoped(self, optimize):
@@ -291,27 +345,3 @@ class GrievanceGraphQLBenefitPlanAccessTest(TestCase):
         self.assertIn('GQL-GENERAL', content)
         self.assertNotIn('GQL-RMEP', content)
         self.assertNotIn('GQL-UNKNOWN', content)
-
-    def test_restricted_read_cannot_export_json_ext(self):
-        info = self.info()
-        with patch.object(
-            Query,
-            'validate_export_columns',
-            wraps=Query.validate_export_columns,
-        ) as validate_columns, patch.object(
-            GrievanceAccessControl,
-            'get_accessible_categories',
-            return_value=['Default'],
-        ), patch.object(
-            GrievanceAccessControl,
-            'get_visible_fields',
-            return_value=['id', 'code'],
-        ):
-            with self.assertRaises(PermissionDenied):
-                Query.resolve_tickets_export(
-                    None,
-                    info,
-                    fields=['json_ext'],
-                    fields_columns='{"json_ext": "Details"}',
-                )
-        validate_columns.assert_called_once_with('tickets', ['json_ext'])

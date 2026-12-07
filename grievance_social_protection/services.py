@@ -616,10 +616,13 @@ class TicketService(BaseService):
             with transaction.atomic():
                 self.validation_class.validate_update(self.user, **obj_data)
                 ticket_id = obj_data.get('id')
-                ticket = self._validate_existing_ticket_access(
-                    {'id': ticket_id},
-                    access_type=GrievanceAccessControl.PERM_UPDATE,
-                )
+                if access_control_enabled():
+                    ticket = self._validate_existing_ticket_access(
+                        {'id': ticket_id},
+                        access_type=GrievanceAccessControl.PERM_UPDATE,
+                    )
+                else:
+                    ticket = Ticket.objects.filter(id=ticket_id).first()
                 ticket.status = Ticket.TicketStatus.OPEN
                 self._check_if_comment_resolution(ticket_id)
                 ticket.save(user=self.user)

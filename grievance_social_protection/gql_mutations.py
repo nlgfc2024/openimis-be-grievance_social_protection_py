@@ -8,6 +8,7 @@ from .models import Ticket, TicketMutation, Comment
 
 from django.core.exceptions import ValidationError, PermissionDenied
 from .apps import TicketConfig
+from .benefit_plan_access import access_control_enabled
 from django.utils.translation import gettext_lazy as _
 
 from .services import TicketService, CommentService
@@ -143,6 +144,9 @@ class DeleteTicketMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
 
     @classmethod
     def _mutate(cls, user, **data):
+        if not access_control_enabled():
+            return super()._mutate(user, **data)
+
         ids = data.get('ids') or []
         with transaction.atomic():
             service = TicketService(user)
@@ -152,10 +156,7 @@ class DeleteTicketMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
                     {'id': ticket_id},
                     access_type='delete',
                 )
-            for ticket_id in ids:
-                response = service.delete({'id': ticket_id})
-                if response and not response.get('success', False):
-                    raise ValidationError(response.get('detail'))
+            return super()._mutate(user, **data)
 
     class Input(OpenIMISMutation.Input):
         ids = graphene.List(graphene.UUID)

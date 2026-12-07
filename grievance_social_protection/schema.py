@@ -12,6 +12,7 @@ from core.gql.export_mixin import ExportableQueryMixin
 from core.utils import append_validity_filter
 from .apps import MODULE_NAME
 from .access_control import GrievanceAccessControl
+from .benefit_plan_access import filter_tickets_by_benefit_plan_access
 
 from .gql_queries import (
     TicketGQLType, CommentGQLType, GrievanceTypeConfigurationGQLType,
@@ -106,7 +107,18 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
         query = Ticket.objects.filter(*append_validity_filter(**kwargs)).all().order_by('title')
 
-        query = Ticket.get_queryset(query, info.context.user)
+        query = GrievanceAccessControl.filter_ticket_queryset(
+            query,
+            info.context.user,
+        )
+        query = GrievanceAccessControl.apply_view_scope(
+            query,
+            info.context.user,
+        )
+        query = filter_tickets_by_benefit_plan_access(
+            query,
+            info.context.user,
+        )
 
         return gql_optimizer.query(query, info)
 
@@ -131,10 +143,21 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
             if ticket_version:
                 filters.append(Q(version=ticket_version))
             query = model.history.filter(*filters).all().as_instances()
-            query = Ticket.scope_queryset(query, info.context.user)
         else:
             query = model.objects.filter(*filters, is_deleted=False).all()
-            query = Ticket.get_queryset(query, info.context.user)
+
+        query = GrievanceAccessControl.filter_ticket_queryset(
+            query,
+            info.context.user,
+        )
+        query = GrievanceAccessControl.apply_view_scope(
+            query,
+            info.context.user,
+        )
+        query = filter_tickets_by_benefit_plan_access(
+            query,
+            info.context.user,
+        )
 
         custom_filters = kwargs.get("customFilters")
         if custom_filters:
@@ -168,10 +191,18 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
         query = Ticket.objects.filter(*filters).all()
 
-        if show_history:
-            query = Ticket.scope_queryset(query, info.context.user)
-        else:
-            query = Ticket.get_queryset(query, info.context.user)
+        query = GrievanceAccessControl.filter_ticket_queryset(
+            query,
+            info.context.user,
+        )
+        query = GrievanceAccessControl.apply_view_scope(
+            query,
+            info.context.user,
+        )
+        query = filter_tickets_by_benefit_plan_access(
+            query,
+            info.context.user,
+        )
 
         return gql_optimizer.query(query, info)
 
@@ -219,27 +250,6 @@ _auto_resolve_tickets_export = Query.resolve_tickets_export
 def _resolve_tickets_export_gated(self, info, **kwargs):
     if not TicketConfig.enable_export:
         raise PermissionDenied(_("Export is disabled for this deployment."))
-    fields = Query.validate_export_columns('tickets', kwargs.get('fields'))
-    user = info.context.user
-    accessible_categories = GrievanceAccessControl.get_accessible_categories(
-        user
-    )
-    for category in accessible_categories:
-        visible_fields = GrievanceAccessControl.get_visible_fields(
-            user,
-            category,
-        )
-        if visible_fields is None:
-            continue
-        allowed = set(visible_fields)
-        denied = [
-            field for field in fields
-            if field.split('__', 1)[0] not in allowed
-        ]
-        if denied:
-            raise PermissionDenied(
-                _("One or more requested export columns are restricted.")
-            )
     return _auto_resolve_tickets_export(self, info, **kwargs)
 
 

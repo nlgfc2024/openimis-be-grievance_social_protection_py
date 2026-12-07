@@ -241,6 +241,29 @@ class MutationBenefitPlanAccessTest(TestCase):
         self.assertFalse(authorized.is_deleted)
         self.assertFalse(denied.is_deleted)
 
+    @patch.object(
+        TicketService,
+        'delete',
+        side_effect=AssertionError('delete authorization was duplicated'),
+    )
+    def test_authorized_delete_batch_delegates_once_to_inherited_mutation(
+        self,
+        service_delete,
+    ):
+        first = self.ticket(self.upg, self.upg_individual)
+        second = self.ticket(self.upg, self.upg_individual)
+
+        DeleteTicketMutation._mutate(
+            self.upg_user,
+            ids=[first.id, second.id],
+        )
+
+        service_delete.assert_not_called()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertTrue(first.is_deleted)
+        self.assertTrue(second.is_deleted)
+
     def test_feature_disabled_preserves_legacy_mutation_access(self):
         ticket = self.ticket(self.upg, self.upg_individual)
         SocialProtectionConfig.enable_benefit_plan_access_control = False
@@ -258,3 +281,54 @@ class MutationBenefitPlanAccessTest(TestCase):
         self.assertTrue(comment['success'], comment)
         ticket.refresh_from_db()
         self.assertEqual(ticket.title, 'legacy update')
+
+        closed = self.ticket(
+            self.upg,
+            self.upg_individual,
+            status=Ticket.TicketStatus.CLOSED,
+        )
+        resolution = self.comment(closed, is_resolution=True)
+        service = TicketService(self.rmep_user)
+        with patch.object(
+            service,
+            '_validate_existing_ticket_access',
+            side_effect=AssertionError('legacy reopen was authorization-gated'),
+        ):
+            reopened = service.reopen_ticket({'id': closed.id})
+        self.assertTrue(reopened['success'], reopened)
+        closed.refresh_from_db()
+        resolution.refresh_from_db()
+        self.assertEqual(closed.status, Ticket.TicketStatus.OPEN)
+        self.assertFalse(resolution.is_resolution)
+
+        deleted = self.ticket(self.upg, self.upg_individual)
+        with patch.object(
+            TicketService,
+            '_validate_existing_ticket_access',
+            side_effect=AssertionError('legacy deletion was authorization-gated'),
+        ):
+            DeleteTicketMutation._mutate(
+                self.rmep_user,
+                ids=[deleted.id],
+            )
+        deleted.refresh_from_db()
+        self.assertTrue(deleted.is_deleted)
+
+    def test_feature_disabled_direct_service_delete_keeps_permissions(self):
+        ticket = self.ticket(self.upg, self.upg_individual)
+        SocialProtectionConfig.enable_benefit_plan_access_control = False
+        service = TicketService(self.rmep_user)
+
+        with patch.object(
+            service,
+            '_check_access_or_raise',
+            wraps=service._check_access_or_raise,
+        ) as check_access:
+            result = service.delete({'id': ticket.id})
+
+        self.assertTrue(result['success'], result)
+        check_access.assert_called_once_with(
+            ticket.category,
+            ticket.flags,
+            'delete',
+        )

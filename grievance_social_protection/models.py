@@ -184,15 +184,32 @@ class Comment(HistoryModel):
         # GraphQL calls with an info object while Rest calls with the user itself
         if isinstance(user, ResolveInfo):
             user = user.context.user
-        # Comments always inherit the complete parent-ticket scope. Benefit
-        # Plan authorization therefore remains active even when ROW_SECURITY
-        # is disabled, while legacy category/flag/view rules retain their
-        # existing ROW_SECURITY feature behavior through Ticket.get_queryset.
-        allowed_ticket_ids = Ticket.get_queryset(
-            Ticket.objects.all(),
-            user,
-        ).values_list('id', flat=True)
-        return queryset.filter(ticket_id__in=allowed_ticket_ids)
+        if settings.ROW_SECURITY and user.is_anonymous:
+            return queryset.filter(id=None)
+        if settings.ROW_SECURITY:
+            # Preserve the legacy parent-ticket category/flag restriction.
+            allowed_tickets = Ticket.filter_queryset()
+            allowed_tickets = GrievanceAccessControl.filter_ticket_queryset(
+                allowed_tickets,
+                user,
+            )
+            queryset = queryset.filter(
+                ticket_id__in=allowed_tickets.values_list('id', flat=True),
+            )
+
+        from .benefit_plan_access import (
+            access_control_enabled,
+            filter_tickets_by_benefit_plan_access,
+        )
+        if access_control_enabled():
+            allowed_tickets = filter_tickets_by_benefit_plan_access(
+                Ticket.filter_queryset(),
+                user,
+            )
+            queryset = queryset.filter(
+                ticket_id__in=allowed_tickets.values_list('id', flat=True),
+            )
+        return queryset
 
 
 # LEFT IF NEEDED IN THE FUTURE
