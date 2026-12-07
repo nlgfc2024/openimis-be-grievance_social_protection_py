@@ -373,9 +373,13 @@ On create, `TicketService` denormalises the reporter's participant details into
   reporter's village to the District (type `R`) ancestor;
 - `micro_catchment` — from the reporter's GVH / TA via the
   `location.MicroCatchmentGVH` / `MicroCatchmentTA` link tables;
-- `project_name` — the reporter's benefit-plan name;
+- `project_name` — the name of the resolved household/beneficiary project;
 - `days_worked` — count of project time-entry rows with `percent_complete > 0`
   for the resolved enrolment;
+- `paid` — `Yes` when the selected programme has any reconciled benefit for
+  the reporter, or for the household's active `PRIMARY` recipient(s) for group
+  plans; otherwise `No`. This covers all payment cycles and cannot distinguish
+  sub-projects within a benefit plan;
 - `hotspot_name` — the `hotspot` of the resolved project.
 
 **Which enrolment.** The `createTicket` mutation carries the intake selection as
@@ -387,14 +391,16 @@ set. Without the hints, the reporter's first non-deleted enrolment is used
 (individual `Beneficiary` → group `GroupBeneficiary` fallback). Deleted
 beneficiary, group-beneficiary, membership and enrolment rows are excluded
 throughout. This runs as the ticket service, not the requesting user, so it needs
-no extra rights, but `social_protection` and `project_social_protection` must be
-installed. Missing data is skipped silently.
+no extra rights. `social_protection` and `project_social_protection` provide the
+enrolment context; the `payroll` integration is optional. When payroll is not
+installed, `paid` is returned as `No`. Missing project data is skipped silently.
 
 The `grievanceReporterDerivedFields(reporterType, reporterId, projectId,
 groupBeneficiaryId)` query returns the same `json_ext` **without persisting
 anything**, so the intake form can show district / micro-catchment / project /
-hotspot for the selected reporter (and selected project/household) before the
-grievance is saved. It is gated by `gql_query_tickets_perms` (`127000`).
+payment status / hotspot for the selected reporter (and selected
+project/household) before the grievance is saved. It is gated by
+`gql_query_tickets_perms` (`127000`).
 
 ## GraphQL API
 
