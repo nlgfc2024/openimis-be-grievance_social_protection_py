@@ -97,7 +97,8 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
         if not (user_associated_with_ticket(user) or user.has_perms(TicketConfig.gql_query_comments_perms)):
             raise PermissionDenied(_("Unauthorized"))
 
-        return gql_optimizer.query(Comment.objects.all(), info)
+        query = Comment.get_queryset(Comment.objects.all(), user)
+        return gql_optimizer.query(query, info)
 
     def resolve_ticket_details(self, info, **kwargs):
         if not info.context.user.has_perms(TicketConfig.gql_query_tickets_perms):
@@ -105,9 +106,7 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
         query = Ticket.objects.filter(*append_validity_filter(**kwargs)).all().order_by('title')
 
-        # Apply category and flag permission filtering
-        query = GrievanceAccessControl.filter_ticket_queryset(query, info.context.user)
-        query = GrievanceAccessControl.apply_view_scope(query, info.context.user)
+        query = Ticket.get_queryset(query, info.context.user)
 
         return gql_optimizer.query(query, info)
 
@@ -132,12 +131,10 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
             if ticket_version:
                 filters.append(Q(version=ticket_version))
             query = model.history.filter(*filters).all().as_instances()
+            query = Ticket.scope_queryset(query, info.context.user)
         else:
             query = model.objects.filter(*filters, is_deleted=False).all()
-
-        # Apply category and flag permission filtering
-        query = GrievanceAccessControl.filter_ticket_queryset(query, info.context.user)
-        query = GrievanceAccessControl.apply_view_scope(query, info.context.user)
+            query = Ticket.get_queryset(query, info.context.user)
 
         custom_filters = kwargs.get("customFilters")
         if custom_filters:
@@ -171,9 +168,10 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
         query = Ticket.objects.filter(*filters).all()
 
-        # Apply category and flag permission filtering
-        query = GrievanceAccessControl.filter_ticket_queryset(query, info.context.user)
-        query = GrievanceAccessControl.apply_view_scope(query, info.context.user)
+        if show_history:
+            query = Ticket.scope_queryset(query, info.context.user)
+        else:
+            query = Ticket.get_queryset(query, info.context.user)
 
         return gql_optimizer.query(query, info)
 
@@ -221,6 +219,27 @@ _auto_resolve_tickets_export = Query.resolve_tickets_export
 def _resolve_tickets_export_gated(self, info, **kwargs):
     if not TicketConfig.enable_export:
         raise PermissionDenied(_("Export is disabled for this deployment."))
+    fields = Query.validate_export_columns('tickets', kwargs.get('fields'))
+    user = info.context.user
+    accessible_categories = GrievanceAccessControl.get_accessible_categories(
+        user
+    )
+    for category in accessible_categories:
+        visible_fields = GrievanceAccessControl.get_visible_fields(
+            user,
+            category,
+        )
+        if visible_fields is None:
+            continue
+        allowed = set(visible_fields)
+        denied = [
+            field for field in fields
+            if field.split('__', 1)[0] not in allowed
+        ]
+        if denied:
+            raise PermissionDenied(
+                _("One or more requested export columns are restricted.")
+            )
     return _auto_resolve_tickets_export(self, info, **kwargs)
 
 

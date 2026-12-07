@@ -8,7 +8,11 @@ from django.db import models
 from graphene import ObjectType
 from graphene_django import DjangoObjectType
 from django.contrib.contenttypes.models import ContentType
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import (
+    ObjectDoesNotExist,
+    PermissionDenied,
+    ValidationError,
+)
 from django.utils.translation import gettext as _
 
 from core.gql_queries import UserGQLType
@@ -144,6 +148,29 @@ class TicketGQLType(DjangoObjectType):
     reporter_last_name = graphene.String()
     reporter_dob = graphene.String()
 
+    @classmethod
+    def get_queryset(cls, queryset, info):
+        """Scope list, nested, and Relay queryset loading consistently."""
+        check_ticket_perms(info)
+        if queryset.model is not Ticket:
+            # simple-history's ``as_instances()`` still uses the historical
+            # model at the QuerySet layer; retain old versions while applying
+            # the validity-neutral authorization scope.
+            return Ticket.scope_queryset(queryset, info.context.user)
+        return Ticket.get_queryset(queryset, info.context.user)
+
+    @classmethod
+    def get_node(cls, info, id):
+        """Prevent a direct Relay ID from bypassing ticket authorization."""
+        check_ticket_perms(info)
+        try:
+            return Ticket.get_queryset(
+                Ticket.objects.all(),
+                info.context.user,
+            ).get(pk=id)
+        except (ObjectDoesNotExist, ValueError, ValidationError):
+            return None
+
     # Access level for this ticket based on user's rights
     access_level = graphene.String()
 
@@ -254,7 +281,11 @@ class TicketGQLType(DjangoObjectType):
     @staticmethod
     def resolve_is_history(root, info):
         check_ticket_perms(info)
-        return not root.version == Ticket.objects.get(id=root.id).version
+        current_version = Ticket.get_queryset(
+            Ticket.objects.filter(id=root.id),
+            info.context.user,
+        ).values_list('version', flat=True).first()
+        return current_version is None or root.version != current_version
 
     @staticmethod
     def _unregistered_reporter(root):
@@ -395,6 +426,23 @@ class CommentGQLType(DjangoObjectType):
     commenter_first_name = graphene.String()
     commenter_last_name = graphene.String()
     commenter_dob = graphene.String()
+
+    @classmethod
+    def get_queryset(cls, queryset, info):
+        check_comment_perms(info)
+        return Comment.get_queryset(queryset, info.context.user)
+
+    @classmethod
+    def get_node(cls, info, id):
+        """Prevent direct Relay comment IDs from exposing parent tickets."""
+        check_comment_perms(info)
+        try:
+            return Comment.get_queryset(
+                Comment.objects.all(),
+                info.context.user,
+            ).get(pk=id)
+        except (ObjectDoesNotExist, ValueError, ValidationError):
+            return None
 
     @staticmethod
     def resolve_commenter_type(root, info):
