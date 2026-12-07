@@ -34,6 +34,7 @@ class CreateTicketInputType(OpenIMISMutation.Input):
     reporter_dob = graphene.Date(required=False)
     reporter_phone = graphene.String(required=False)
     reporter_national_id = graphene.String(required=False)
+    benefit_plan_id = graphene.UUID(required=False)
     reporter_project_id = graphene.String(required=False)
     reporter_group_beneficiary_id = graphene.String(required=False)
     attending_staff_id = graphene.UUID(required=False)

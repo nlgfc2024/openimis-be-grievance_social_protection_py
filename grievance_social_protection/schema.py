@@ -81,6 +81,7 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
     grievance_reporter_derived_fields = graphene.JSONString(
         reporter_type=graphene.String(required=True),
         reporter_id=graphene.String(required=True),
+        benefit_plan_id=graphene.UUID(required=False),
         project_id=graphene.String(required=False),
         group_beneficiary_id=graphene.String(required=False),
     )
@@ -189,14 +190,25 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
         return GrievanceTypeConfigurationGQLType()
 
     def resolve_grievance_reporter_derived_fields(
-        self, info, reporter_type, reporter_id, project_id=None, group_beneficiary_id=None, **kwargs,
+        self,
+        info,
+        reporter_type,
+        reporter_id,
+        benefit_plan_id=None,
+        project_id=None,
+        group_beneficiary_id=None,
+        **kwargs,
     ):
         user = info.context.user
         if isinstance(user, AnonymousUser) or not user.has_perms(TicketConfig.gql_query_tickets_perms):
             raise PermissionDenied(_("unauthorized"))
         from .services import TicketService
         return TicketService(user).preview_reporter_derived_fields(
-            reporter_type, reporter_id, project_id, group_beneficiary_id,
+            reporter_type,
+            reporter_id,
+            project_id=project_id,
+            group_beneficiary_id=group_beneficiary_id,
+            benefit_plan_id=benefit_plan_id,
         )
 
 

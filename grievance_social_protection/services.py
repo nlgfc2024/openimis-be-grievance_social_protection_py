@@ -28,6 +28,11 @@ from grievance_social_protection.validations import (
 )
 from grievance_social_protection.access_control import GrievanceAccessControl
 from grievance_social_protection.apps import TicketConfig
+from grievance_social_protection.benefit_plan_access import (
+    access_control_enabled,
+    resolve_grievance_ownership,
+    validate_ticket_benefit_plan_access,
+)
 from tasks_management.apps import TasksManagementConfig
 from tasks_management.models import Task
 from tasks_management.services import TaskService, _get_std_task_data_payload
@@ -113,7 +118,7 @@ def _count_enrollment_days_worked(enrollment):
 
 def _resolve_reporter_enrolment(reporter_type, reporter_id, *, project_id=None, group_beneficiary_id=None):
     """
-    Resolve the reporter to their project enrolment, honouring the intake
+    Legacy feature-disabled reporter enrolment derivation. Honour the intake
     selection when it is passed:
 
       * ``project_id`` / ``group_beneficiary_id`` pin the exact enrolment, and
@@ -426,6 +431,7 @@ class TicketService(BaseService):
     @register_service_signal('ticket_service.create')
     def create(self, obj_data):
         self._get_content_type(obj_data)
+        ownership_context = self._resolve_creation_ownership(obj_data)
         self._generate_code(obj_data)
         # Assign default category before access control so permission
         # checks always have a category to validate against.
@@ -447,8 +453,8 @@ class TicketService(BaseService):
         self._denormalize_reporter_fields(obj_data)
         self._apply_derived_district(obj_data)
         self._apply_derived_micro_catchment(obj_data)
-        self._apply_derived_paid(obj_data)
-        self._apply_derived_project_fields(obj_data)
+        self._apply_derived_paid(obj_data, ownership_context)
+        self._apply_derived_project_fields(obj_data, ownership_context)
         self._apply_auto_assignment(obj_data)
         self._apply_status_transition(obj_data)
         self._apply_partial_wages_workflow(obj_data)
@@ -556,9 +562,28 @@ class TicketService(BaseService):
             comment.save(user=self.user)
 
     def _get_content_type(self, obj_data):
-        if 'reporter_type' in obj_data:
+        if obj_data.get('reporter_type'):
             content_type = ContentType.objects.get(model=obj_data['reporter_type'].lower())
             obj_data['reporter_type'] = content_type
+
+    def _resolve_creation_ownership(self, obj_data):
+        """Authorize and persist intake ownership before any derivation."""
+        benefit_plan_id = obj_data.pop('benefit_plan_id', None)
+        context = resolve_grievance_ownership(
+            self.user,
+            obj_data.get('reporter_type'),
+            obj_data.get('reporter_id'),
+            benefit_plan_id=benefit_plan_id,
+            project_id=obj_data.get('reporter_project_id'),
+            group_beneficiary_id=obj_data.get(
+                'reporter_group_beneficiary_id'
+            ),
+        )
+        if context is None:
+            return None
+        obj_data['ownership_type'] = context.ownership_type
+        obj_data['benefit_plan'] = context.benefit_plan
+        return context
 
     def _generate_code(self, obj_data):
         if not obj_data.get('code'):
@@ -809,7 +834,7 @@ class TicketService(BaseService):
     # preview args); consumed and stripped here, never written to the model.
     REPORTER_ENROLMENT_CONTEXT_KEYS = ('reporter_project_id', 'reporter_group_beneficiary_id')
 
-    def _apply_derived_paid(self, obj_data):
+    def _apply_derived_paid(self, obj_data, ownership_context=None):
         """Save the reporter's payment status as an immutable ticket snapshot.
 
         A reconciled benefit is a confirmed payment. Group benefits are paid to
@@ -827,18 +852,27 @@ class TicketService(BaseService):
         if not individual:
             return
 
-        holder = None
-        enrollment = None
-        try:
-            holder, enrollment = _resolve_reporter_enrolment(
-                reporter_type,
-                reporter_id,
-                project_id=obj_data.get('reporter_project_id'),
-                group_beneficiary_id=obj_data.get('reporter_group_beneficiary_id'),
-            )
-        except (ValueError, ValidationError, ObjectDoesNotExist):
-            # Intake context is optional; fall back to the reporter itself.
-            pass
+        if (
+            ownership_context is not None
+            and ownership_context.benefit_plan is None
+        ):
+            return
+
+        holder = getattr(ownership_context, 'holder', None)
+        enrollment = getattr(ownership_context, 'enrollment', None)
+        if ownership_context is None:
+            try:
+                holder, enrollment = _resolve_reporter_enrolment(
+                    reporter_type,
+                    reporter_id,
+                    project_id=obj_data.get('reporter_project_id'),
+                    group_beneficiary_id=obj_data.get(
+                        'reporter_group_beneficiary_id'
+                    ),
+                )
+            except (ValueError, ValidationError, ObjectDoesNotExist):
+                # Preserve the feature-disabled legacy fallback.
+                pass
 
         recipient_ids = [individual.id]
         if holder is not None and getattr(holder, 'group_id', None):
@@ -876,14 +910,13 @@ class TicketService(BaseService):
         json_ext['paid'] = 'Yes' if paid else 'No'
         obj_data['json_ext'] = json_ext
 
-    def _apply_derived_project_fields(self, obj_data):
+    def _apply_derived_project_fields(self, obj_data, ownership_context=None):
         """
         Derive project_name, days_worked and hotspot_name from the exact project
         enrolment the intake form pointed at (`reporter_project_id` /
-        `reporter_group_beneficiary_id`), falling back to the reporter's first
-        enrolment when none was selected. No reporter, or a reporter that does
-        not belong to the selected project/household, leaves these fields unset
-        — no error.
+        `reporter_group_beneficiary_id`). The verified ownership context is used
+        while Benefit Plan access control is enabled; only the feature-disabled
+        legacy path falls back to the reporter's first enrolment.
         """
         project_id = obj_data.pop('reporter_project_id', None)
         group_beneficiary_id = obj_data.pop('reporter_group_beneficiary_id', None)
@@ -893,14 +926,21 @@ class TicketService(BaseService):
         if not reporter_type or not reporter_id:
             return
 
-        try:
-            holder, enrollment = _resolve_reporter_enrolment(
-                reporter_type, reporter_id,
-                project_id=project_id, group_beneficiary_id=group_beneficiary_id,
-            )
-        except (ValueError, ValidationError, ObjectDoesNotExist):
-            # a malformed id hint must not block ticket creation
-            return
+        if ownership_context is not None:
+            if ownership_context.benefit_plan is None:
+                return
+            holder = ownership_context.holder
+            enrollment = ownership_context.enrollment
+        else:
+            try:
+                holder, enrollment = _resolve_reporter_enrolment(
+                    reporter_type, reporter_id,
+                    project_id=project_id,
+                    group_beneficiary_id=group_beneficiary_id,
+                )
+            except (ValueError, ValidationError, ObjectDoesNotExist):
+                # Preserve the feature-disabled legacy tolerance.
+                return
         if holder is None and enrollment is None:
             return
 
@@ -918,7 +958,12 @@ class TicketService(BaseService):
         obj_data['json_ext'] = json_ext
 
     def preview_reporter_derived_fields(
-        self, reporter_type_name, reporter_id, project_id=None, group_beneficiary_id=None,
+        self,
+        reporter_type_name,
+        reporter_id,
+        project_id=None,
+        group_beneficiary_id=None,
+        benefit_plan_id=None,
     ):
         """
         The participant ``json_ext`` a ticket WOULD receive for this reporter and
@@ -936,11 +981,19 @@ class TicketService(BaseService):
         }
         try:
             self._get_content_type(obj_data)
+            ownership_context = resolve_grievance_ownership(
+                self.user,
+                obj_data.get('reporter_type'),
+                obj_data.get('reporter_id'),
+                benefit_plan_id=benefit_plan_id,
+                project_id=project_id,
+                group_beneficiary_id=group_beneficiary_id,
+            )
             self._denormalize_reporter_fields(obj_data)
             self._apply_derived_district(obj_data)
             self._apply_derived_micro_catchment(obj_data)
-            self._apply_derived_paid(obj_data)
-            self._apply_derived_project_fields(obj_data)
+            self._apply_derived_paid(obj_data, ownership_context)
+            self._apply_derived_project_fields(obj_data, ownership_context)
         except (LookupError, ObjectDoesNotExist, ValueError):
             # Unknown / malformed reporter — nothing to preview, not an error.
             return {}
