@@ -19,6 +19,11 @@ def check_if_user_or_individual(generic_field):
 
 
 class Ticket(HistoryBusinessModel):
+    class OwnershipType(models.TextChoices):
+        PROGRAMME = 'PROGRAMME', 'Programme-specific'
+        GENERAL = 'GENERAL', 'General'
+        UNKNOWN = 'UNKNOWN', 'Unknown historical ownership'
+
     class TicketStatus(models.TextChoices):
         # TMP FOR NOW
         RECEIVED = 'RECEIVED', 'Received'
@@ -51,6 +56,20 @@ class Ticket(HistoryBusinessModel):
     resolution = models.CharField(max_length=255, blank=True, null=True)
 
     wage_amount = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
+    benefit_plan = models.ForeignKey(
+        'social_protection.BenefitPlan',
+        models.DO_NOTHING,
+        blank=True,
+        null=True,
+        db_index=True,
+        related_name='grievance_tickets',
+    )
+    ownership_type = models.CharField(
+        max_length=16,
+        choices=OwnershipType.choices,
+        default=OwnershipType.UNKNOWN,
+        db_index=True,
+    )
 
     def clean(self):
         super().clean()
@@ -76,8 +95,22 @@ class Ticket(HistoryBusinessModel):
     @classmethod
     def get_queryset(cls, queryset, user):
         queryset = cls.filter_queryset(queryset)
+        return cls.scope_queryset(queryset, user)
+
+    @classmethod
+    def scope_queryset(cls, queryset, user):
+        """Apply every user scope without changing record validity.
+
+        History resolvers use this method so old versions remain queryable but
+        cannot bypass Benefit Plan, category, flag, or geographical access.
+        """
+        from .benefit_plan_access import filter_tickets_by_benefit_plan_access
+
         if isinstance(user, ResolveInfo):
             user = user.context.user
+        # Benefit Plan scope is a separate security boundary. It must remain
+        # effective even when legacy ROW_SECURITY filtering is disabled.
+        queryset = filter_tickets_by_benefit_plan_access(queryset, user)
         if settings.ROW_SECURITY and user.is_anonymous:
             return queryset.filter(id=None)
         if settings.ROW_SECURITY:
@@ -86,6 +119,23 @@ class Ticket(HistoryBusinessModel):
             # AND view-scope restriction on top.
             queryset = GrievanceAccessControl.apply_view_scope(queryset, user)
         return queryset
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                check=(
+                    models.Q(
+                        ownership_type='PROGRAMME',
+                        benefit_plan__isnull=False,
+                    )
+                    | models.Q(
+                        ownership_type__in=('GENERAL', 'UNKNOWN'),
+                        benefit_plan__isnull=True,
+                    )
+                ),
+                name='grievance_ticket_valid_ownership',
+            ),
+        ]
 
 
 class TicketMutation(core_models.UUIDModel, core_models.ObjectMutation):
@@ -134,18 +184,15 @@ class Comment(HistoryModel):
         # GraphQL calls with an info object while Rest calls with the user itself
         if isinstance(user, ResolveInfo):
             user = user.context.user
-        if settings.ROW_SECURITY and user.is_anonymous:
-            return queryset.filter(id=None)
-        if settings.ROW_SECURITY:
-            # Filter out comments for tickets the user cannot see
-            # Get the tickets queryset filtered by user permissions
-            allowed_tickets = Ticket.filter_queryset()
-            allowed_tickets = GrievanceAccessControl.filter_ticket_queryset(allowed_tickets, user)
-            allowed_ticket_ids = allowed_tickets.values_list('id', flat=True)
-
-            # Only show comments for tickets the user can access
-            queryset = queryset.filter(ticket_id__in=allowed_ticket_ids)
-        return queryset
+        # Comments always inherit the complete parent-ticket scope. Benefit
+        # Plan authorization therefore remains active even when ROW_SECURITY
+        # is disabled, while legacy category/flag/view rules retain their
+        # existing ROW_SECURITY feature behavior through Ticket.get_queryset.
+        allowed_ticket_ids = Ticket.get_queryset(
+            Ticket.objects.all(),
+            user,
+        ).values_list('id', flat=True)
+        return queryset.filter(ticket_id__in=allowed_ticket_ids)
 
 
 # LEFT IF NEEDED IN THE FUTURE
