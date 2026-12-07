@@ -465,12 +465,20 @@ class TicketService(BaseService):
 
     @register_service_signal('ticket_service.update')
     def update(self, obj_data):
-        # Reporter enrolment context is a create-time hint only.
+        existing_ticket = self._validate_existing_ticket_access(
+            obj_data,
+            access_type=GrievanceAccessControl.PERM_UPDATE,
+        )
+        self._validate_immutable_ownership(existing_ticket, obj_data)
+        self._validate_updated_reporter(existing_ticket, obj_data)
+        # Reporter enrolment and Benefit Plan context are create-time only.
         for key in self.REPORTER_ENROLMENT_CONTEXT_KEYS:
             obj_data.pop(key, None)
+        obj_data.pop('benefit_plan_id', None)
+        obj_data.pop('benefit_plan', None)
+        obj_data.pop('ownership_type', None)
         self._get_content_type(obj_data)
         self._apply_unregistered_reporter(obj_data)
-        self._validate_existing_ticket_access(obj_data, access_type=GrievanceAccessControl.PERM_UPDATE)
         self._validate_access_control(obj_data, access_type=GrievanceAccessControl.PERM_UPDATE)
         self._apply_category_defaults(obj_data)
         # Re-validate after defaults may have added restricted flags
@@ -524,15 +532,82 @@ class TicketService(BaseService):
         return ticket
 
     def _validate_existing_ticket_access(self, obj_data, access_type):
-        """Validate user has permission for the existing ticket's category and flags"""
+        """Validate every access layer against the persisted ticket."""
         if not obj_data.get('uuid') and not obj_data.get('id'):
-            return
+            return None
 
         ticket = self._get_existing_ticket(obj_data)
         if not ticket:
             raise ValidationError("Ticket does not exist.")
 
+        try:
+            validate_ticket_benefit_plan_access(ticket, self.user)
+        except PermissionDenied as exc:
+            raise ValidationError(str(exc))
         self._check_access_or_raise(ticket.category, ticket.flags, access_type)
+        return ticket
+
+    @staticmethod
+    def _submitted_benefit_plan_id(obj_data):
+        value = obj_data.get('benefit_plan_id', obj_data.get('benefit_plan'))
+        return getattr(value, 'pk', value)
+
+    def _validate_immutable_ownership(self, ticket, obj_data):
+        """Reject attempts to rewrite canonical ownership on an update."""
+        if ticket is None:
+            return
+        if 'benefit_plan_id' in obj_data or 'benefit_plan' in obj_data:
+            submitted = self._submitted_benefit_plan_id(obj_data)
+            if str(submitted or '') != str(ticket.benefit_plan_id or ''):
+                raise ValidationError(
+                    "A grievance's Benefit Plan ownership cannot be changed."
+                )
+        if (
+            'ownership_type' in obj_data
+            and obj_data.get('ownership_type') != ticket.ownership_type
+        ):
+            raise ValidationError(
+                "A grievance's ownership classification cannot be changed."
+            )
+
+    def _validate_updated_reporter(self, ticket, obj_data):
+        """Keep reporter changes within the ticket's stored ownership."""
+        if ticket is None or not access_control_enabled():
+            return
+        reporter_changed = any(
+            key in obj_data for key in ('reporter_type', 'reporter_id')
+        )
+        if not reporter_changed:
+            return
+        if ticket.ownership_type == Ticket.OwnershipType.UNKNOWN:
+            raise ValidationError(
+                "A reporter cannot be changed while grievance ownership is unknown."
+            )
+
+        reporter_type = obj_data.get('reporter_type', ticket.reporter_type)
+        if isinstance(reporter_type, str):
+            reporter_type = ContentType.objects.get(
+                model=reporter_type.lower(),
+            )
+        reporter_id = obj_data.get('reporter_id', ticket.reporter_id)
+        context = resolve_grievance_ownership(
+            self.user,
+            reporter_type,
+            reporter_id,
+            benefit_plan_id=ticket.benefit_plan_id,
+            project_id=obj_data.get('reporter_project_id'),
+            group_beneficiary_id=obj_data.get(
+                'reporter_group_beneficiary_id'
+            ),
+        )
+        if (
+            context.ownership_type != ticket.ownership_type
+            or getattr(context.benefit_plan, 'pk', None)
+            != ticket.benefit_plan_id
+        ):
+            raise ValidationError(
+                "The selected reporter conflicts with grievance ownership."
+            )
 
     @register_service_signal('ticket_service.reopen_ticket')
     @check_authentication
@@ -541,7 +616,10 @@ class TicketService(BaseService):
             with transaction.atomic():
                 self.validation_class.validate_update(self.user, **obj_data)
                 ticket_id = obj_data.get('id')
-                ticket = Ticket.objects.filter(id=ticket_id).first()
+                ticket = self._validate_existing_ticket_access(
+                    {'id': ticket_id},
+                    access_type=GrievanceAccessControl.PERM_UPDATE,
+                )
                 ticket.status = Ticket.TicketStatus.OPEN
                 self._check_if_comment_resolution(ticket_id)
                 ticket.save(user=self.user)
@@ -1174,6 +1252,8 @@ class CommentService:
             with transaction.atomic():
                 self._get_content_type(obj_data)
                 ticket_id = obj_data.get('ticket_id')
+                ticket = Ticket.filter_queryset().filter(id=ticket_id).first()
+                validate_ticket_benefit_plan_access(ticket, self.user)
                 self.validation_class.validate_create(self.user, **obj_data)
 
                 comment_obj = self.OBJECT_TYPE(**obj_data)
@@ -1208,6 +1288,7 @@ class CommentService:
                 self.validation_class.validate_resolve_grievance_by_comment(self.user, **obj_data)
                 comment = Comment.objects.filter(id=obj_data.get('id')).first()
                 ticket = comment.ticket
+                validate_ticket_benefit_plan_access(ticket, self.user)
                 ticket.status = Ticket.TicketStatus.CLOSED
                 comment.is_resolution = True
                 ticket.save(user=self.user)

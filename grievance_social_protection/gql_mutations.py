@@ -1,4 +1,5 @@
 import graphene
+from django.db import transaction
 
 from core.gql.gql_mutations.base_mutation import BaseHistoryModelCreateMutationMixin, BaseMutation, \
     BaseHistoryModelUpdateMutationMixin, BaseHistoryModelDeleteMutationMixin
@@ -139,6 +140,22 @@ class DeleteTicketMutation(BaseHistoryModelDeleteMutationMixin, BaseMutation):
         if not user.has_perms(
                 TicketConfig.gql_mutation_delete_tickets_perms):
             raise ValidationError("mutation.authentication_required")
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        ids = data.get('ids') or []
+        with transaction.atomic():
+            service = TicketService(user)
+            # Authorize the entire batch before deleting its first ticket.
+            for ticket_id in ids:
+                service._validate_existing_ticket_access(
+                    {'id': ticket_id},
+                    access_type='delete',
+                )
+            for ticket_id in ids:
+                response = service.delete({'id': ticket_id})
+                if response and not response.get('success', False):
+                    raise ValidationError(response.get('detail'))
 
     class Input(OpenIMISMutation.Input):
         ids = graphene.List(graphene.UUID)
