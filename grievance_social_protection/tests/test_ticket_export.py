@@ -8,12 +8,18 @@ calls graphene_django_optimizer.query(query, info), which needs a genuine
 ResolveInfo with real field-selection AST — a Mock(spec=ResolveInfo) makes it
 hang trying to introspect the mock.
 """
+import csv
+import io
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import PermissionDenied
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from graphene import Schema
 from graphene.test import Client
+from pandas import DataFrame, isna
 
 from location.models import Location, UserDistrict
 
@@ -21,11 +27,80 @@ from core.models import ExportableQueryModel
 from core.models.openimis_graphql_test_case import BaseTestContext
 from core.test_helpers import LogInHelper, create_test_interactive_user, create_test_role
 from grievance_social_protection.apps import TicketConfig
+from grievance_social_protection.gql_queries import TicketGQLType
 from grievance_social_protection.models import Ticket
 from grievance_social_protection.schema import Query
 from grievance_social_protection.tests.test_helpers import (
-    setup_grievance_config, restore_grievance_config, assign_rights_to_user,
+    setup_grievance_config, restore_grievance_config, assign_rights_to_user, create_test_individual,
 )
+
+
+class ReporterNameExportPatchTest(SimpleTestCase):
+    def test_name_uses_existing_field_restrictions(self):
+        ticket = SimpleNamespace(
+            reporter_type=None,
+            json_ext={'unregistered_reporter': {'first_name': 'Private', 'last_name': 'Person'}},
+        )
+        with patch('grievance_social_protection.gql_queries.check_ticket_perms'), \
+             patch.object(TicketGQLType, '_should_restrict_field', return_value=True):
+            self.assertEqual(TicketGQLType.resolve_reporter_name(ticket, object()), '[Restricted]')
+
+    def test_computes_names_without_exporting_internal_fields(self):
+        tickets = [
+            SimpleNamespace(id=1, version=1, first='Jane', last='Doe'),
+            SimpleNamespace(id=2, version=1, first='Jane', last='Jane'),
+            SimpleNamespace(id=3, version=2, first='', last='Doe'),
+        ]
+        with patch.object(TicketGQLType, '_should_restrict_field', return_value=False), \
+             patch.object(TicketGQLType, 'resolve_reporter_first_name', side_effect=lambda ticket, info: ticket.first), \
+             patch.object(TicketGQLType, 'resolve_reporter_last_name', side_effect=lambda ticket, info: ticket.last):
+            fields, patches = Query.prepare_export('tickets', tickets, ['code', 'reporter_name'], object())
+            data = DataFrame([['A', 1, 1], ['B', 2, 1], ['C', 3, 2]], columns=fields)
+            for export_patch in patches:
+                data = export_patch(data)
+        self.assertEqual(list(data.columns), ['code', 'reporter_name'])
+        self.assertEqual(data['reporter_name'].tolist(), ['Jane Doe', 'Jane', 'Doe'])
+
+    def test_preserves_requested_id_and_version(self):
+        ticket = SimpleNamespace(id=1, version=2, first='Jane', last='Doe')
+        with patch.object(TicketGQLType, 'resolve_reporter_first_name', return_value=ticket.first), \
+             patch.object(TicketGQLType, 'resolve_reporter_last_name', return_value=ticket.last):
+            fields, patches = Query.prepare_export('tickets', [ticket], ['id', 'version', 'reporter_name'], object())
+            data = DataFrame([[1, 2]], columns=fields)
+            for export_patch in patches:
+                data = export_patch(data)
+        self.assertEqual(list(data.columns), ['id', 'version', 'reporter_name'])
+        self.assertEqual(data['reporter_name'].tolist(), ['Jane Doe'])
+
+    def test_removes_raw_unregistered_reporter_details(self):
+        ticket = SimpleNamespace(id=1, version=1)
+        with patch.object(TicketGQLType, '_should_restrict_field', return_value=True), \
+             patch.object(TicketGQLType, 'resolve_reporter_name', return_value='[Restricted]'):
+            fields, patches = Query.prepare_export('tickets', [ticket], ['json_ext', 'reporter_name'], object())
+            data = DataFrame(
+                [[{'unregistered_reporter': {'first_name': 'Private', 'last_name': 'Person'}}, 1, 1]],
+                columns=fields,
+            )
+            for export_patch in patches:
+                data = export_patch(data)
+        self.assertEqual(data.to_dict('records'), [{'reporter_name': '[Restricted]'}])
+
+    def test_orders_columns_and_masks_restricted_export_fields(self):
+        tickets = [SimpleNamespace(id=1, version=1), SimpleNamespace(id=2, version=1)]
+        requested = ['status', 'reporter_name', 'json_ext__national_id', 'priority']
+        with patch.object(TicketGQLType, 'resolve_reporter_name', side_effect=['Jane Doe', '[Restricted]']), \
+             patch.object(TicketGQLType, '_should_restrict_field', side_effect=lambda field, ticket, info: ticket.id == 2):
+            fields, patches = Query.prepare_export('tickets', tickets, requested, object())
+            data = DataFrame(
+                [['OPEN', 'A', 'High', 1, 1], ['OPEN', 'B', 'High', 2, 1]],
+                columns=fields,
+            )
+            for export_patch in patches:
+                data = export_patch(data)
+        self.assertEqual(list(data.columns), requested)
+        self.assertEqual(data.iloc[0].tolist(), ['OPEN', 'Jane Doe', 'A', 'High'])
+        self.assertEqual(data.iloc[1]['reporter_name'], '[Restricted]')
+        self.assertTrue(all(isna(data.iloc[1][field]) for field in ('status', 'json_ext__national_id', 'priority')))
 
 
 class TicketExportTest(TestCase):
@@ -172,3 +247,46 @@ class TicketExportTest(TestCase):
             self.assertIn('FN-42', content)
         finally:
             ticket.delete(username=self.user.username)
+
+    def test_export_resolves_reporter_names_and_hides_internal_fields(self):
+        individual = create_test_individual(self.user)
+        ticket = Ticket(
+            title='Named reporter', category='Default', status='OPEN', code='TCK-NAME',
+            reporter_type=ContentType.objects.get_for_model(individual),
+            reporter_id=str(individual.id),
+        )
+        ticket.save(user=self.user)
+        with patch(
+            'grievance_social_protection.gql_queries.TicketGQLType._should_restrict_field',
+            return_value=False,
+        ):
+            content = self._content_for(self._export(
+                fields=['code', 'reporterName'],
+                fields_columns={'code': 'Code', 'reporter_name': 'Name'},
+                code='TCK-NAME',
+            ))
+        rows = list(csv.DictReader(io.StringIO(content)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['Name'], 'TestFN TestLN')
+        self.assertNotIn('id', rows[0])
+        self.assertNotIn('version', rows[0])
+
+    def test_export_applies_reporter_name_restrictions(self):
+        ticket = Ticket(
+            title='Restricted reporter', category='Default', status='OPEN', code='TCK-RESTRICT',
+            json_ext={'unregistered_reporter': {'first_name': 'Private', 'last_name': 'Person'}},
+        )
+        ticket.save(user=self.user)
+        with patch(
+            'grievance_social_protection.gql_queries.TicketGQLType._should_restrict_field',
+            return_value=True,
+        ):
+            content = self._content_for(self._export(
+                fields=['code', 'json_ext', 'reporterName'],
+                fields_columns={'code': 'Code', 'reporter_name': 'Name'},
+                code='TCK-RESTRICT',
+            ))
+        rows = list(csv.DictReader(io.StringIO(content)))
+        self.assertEqual(rows[0]['Name'], '[Restricted]')
+        self.assertNotIn('Private', content)
+        self.assertNotIn('Person', content)

@@ -142,6 +142,7 @@ class TicketGQLType(DjangoObjectType):
 
     reporter_first_name = graphene.String()
     reporter_last_name = graphene.String()
+    reporter_name = graphene.String()
     reporter_dob = graphene.String()
 
     # Access level for this ticket based on user's rights
@@ -296,6 +297,14 @@ class TicketGQLType(DjangoObjectType):
                     elif root.reporter_type.name == 'user':
                         return None
         return TicketGQLType._unregistered_reporter(root).get('last_name')
+
+    @staticmethod
+    def resolve_reporter_name(root, info):
+        first_name = TicketGQLType.resolve_reporter_first_name(root, info) or ''
+        last_name = TicketGQLType.resolve_reporter_last_name(root, info) or ''
+        if first_name == last_name:
+            return first_name
+        return ' '.join(filter(None, (first_name, last_name)))
 
     @staticmethod
     def resolve_reporter_dob(root, info):

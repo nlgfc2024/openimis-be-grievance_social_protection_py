@@ -415,6 +415,14 @@ The `grievance_config` query returns:
 - `accessible_categories`: Categories user can create grievances in
 - `accessible_flags`: Flags user can apply to grievances
 
+### Grievance export
+`ticketsExport` accepts `reporterName` as a field and `reporter_name` as its
+column mapping key. It uses the same reporter-name field restrictions as the
+ticket query. Raw unregistered reporter details are excluded when exporting
+this computed name. The grievance CSV export omits the row index; the frontend
+requests its specified columns in the required order, including empty values
+where a JSON field is absent.
+
 ## Access Control Features
 
 1. **Two-Tier Permission System**:

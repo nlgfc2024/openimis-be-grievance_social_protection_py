@@ -49,8 +49,54 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
     # as the tickets query before writing out a CSV export.
     export_patches = {'tickets': [_unfold_json_ext]}
     exportable_fields = ['tickets']
+    export_include_index = False
     module_name = MODULE_NAME
     object_type = "Ticket"
+
+    @classmethod
+    def prepare_export(cls, field_name, queryset, fields, info):
+        fields, patches = super().prepare_export(field_name, queryset, fields, info)
+        if field_name != 'tickets' or 'reporter_name' not in fields:
+            return fields, patches
+
+        name_position = fields.index('reporter_name')
+        export_fields = [field for field in fields if field != 'reporter_name']
+        added_fields = [field for field in ('id', 'version') if field not in export_fields]
+        export_fields.extend(added_fields)
+
+        def add_reporter_names(data_df):
+            tickets = {(ticket.id, ticket.version): ticket for ticket in queryset}
+            ordered_tickets = [tickets[(row_id, version)] for row_id, version in zip(data_df['id'], data_df['version'])]
+            names = [TicketGQLType.resolve_reporter_name(ticket, info) for ticket in ordered_tickets]
+            restricted_fields = {
+                'status': 'status',
+                'priority': 'priority',
+                'attending_staff__username': 'attending_staff',
+            }
+            restricted_fields.update({
+                column: 'json_ext' for column in data_df.columns if column.startswith('json_ext__')
+            })
+            if 'json_ext' in export_fields:
+                restricted_fields.update({
+                    column: 'json_ext' for column in data_df.columns if column not in export_fields
+                })
+            for column, field in restricted_fields.items():
+                if column in data_df.columns:
+                    restricted = [
+                        TicketGQLType._should_restrict_field(field, ticket, info) for ticket in ordered_tickets
+                    ]
+                    data_df.loc[restricted, column] = None
+            private_columns = [
+                column for column in data_df.columns
+                if column == 'reporter_name' or column == 'unregistered_reporter'
+                or column.startswith('unregistered_reporter.')
+            ]
+            data_df = data_df.drop(columns=private_columns)
+            data_df = data_df.drop(columns=added_fields)
+            data_df.insert(min(name_position, len(data_df.columns)), 'reporter_name', names)
+            return data_df
+
+        return export_fields, [*(patches or []), add_reporter_names]
 
     tickets = OrderedDjangoFilterConnectionField(
         TicketGQLType,
