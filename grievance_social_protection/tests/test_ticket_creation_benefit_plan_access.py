@@ -169,7 +169,56 @@ class TicketCreationBenefitPlanAccessTest(TestCase):
         ticket = self.created_ticket(result)
         self.assertEqual(ticket.ownership_type, Ticket.OwnershipType.PROGRAMME)
         self.assertEqual(ticket.benefit_plan_id, self.upg.id)
-        self.assertEqual(ticket.json_ext.get('project_name'), self.upg.name)
+        self.assertEqual(
+            ticket.json_ext.get('project_name'),
+            self.upg_project.name,
+        )
+
+    def test_beneficiary_reporter_requires_explicit_benefit_plan(self):
+        with self.assertRaisesMessage(
+            ValidationError,
+            'Benefit Plan is required for Beneficiary reporters',
+        ):
+            self.service.create(self.payload(
+                reporter_type='beneficiary',
+                reporter_id=str(self.upg_beneficiary.id),
+            ))
+
+    def test_beneficiary_reporter_accepts_authorized_matching_plan(self):
+        ticket = self.created_ticket(self.service.create(self.payload(
+            reporter_type='beneficiary',
+            reporter_id=str(self.upg_beneficiary.id),
+            benefit_plan_id=str(self.upg.id),
+        )))
+
+        self.assertEqual(ticket.ownership_type, Ticket.OwnershipType.PROGRAMME)
+        self.assertEqual(ticket.benefit_plan_id, self.upg.id)
+        self.assertEqual(ticket.reporter_id, str(self.upg_beneficiary.id))
+
+    def test_beneficiary_reporter_rejects_unauthorized_plan(self):
+        with self.assertRaises(PermissionDenied):
+            self.service.create(self.payload(
+                reporter_type='beneficiary',
+                reporter_id=str(self.upg_beneficiary.id),
+                benefit_plan_id=str(self.rmep.id),
+            ))
+
+    def test_beneficiary_reporter_cannot_cross_programmes(self):
+        assignment = UserBenefitPlanAccess(
+            user=self.user,
+            benefit_plan=self.rmep,
+        )
+        assignment.save(user=self.audit_user)
+
+        with self.assertRaisesMessage(
+            ValidationError,
+            'does not belong to the selected Benefit Plan',
+        ):
+            self.service.create(self.payload(
+                reporter_type='beneficiary',
+                reporter_id=str(self.upg_beneficiary.id),
+                benefit_plan_id=str(self.rmep.id),
+            ))
 
     def test_group_programme_validates_household_and_project(self):
         rmep_assignment = UserBenefitPlanAccess(
@@ -186,7 +235,10 @@ class TicketCreationBenefitPlanAccessTest(TestCase):
         ))
         ticket = self.created_ticket(result)
         self.assertEqual(ticket.benefit_plan_id, self.rmep.id)
-        self.assertEqual(ticket.json_ext.get('project_name'), self.rmep.name)
+        self.assertEqual(
+            ticket.json_ext.get('project_name'),
+            self.rmep_project.name,
+        )
 
     @patch.object(TicketService, '_create_partial_wages_task_if_needed')
     @patch.object(TicketService, '_notify_assignee_if_needed')
@@ -238,7 +290,7 @@ class TicketCreationBenefitPlanAccessTest(TestCase):
             None,
             str(self.upg.id),
         )
-        self.assertEqual(preview.get('project_name'), self.upg.name)
+        self.assertEqual(preview.get('project_name'), self.upg_project.name)
         with self.assertRaises(PermissionDenied):
             self.service.preview_reporter_derived_fields(
                 'individual',
@@ -248,6 +300,31 @@ class TicketCreationBenefitPlanAccessTest(TestCase):
                 str(self.rmep.id),
             )
 
+    def test_beneficiary_preview_requires_and_authorizes_benefit_plan(self):
+        with self.assertRaisesMessage(
+            ValidationError,
+            'Benefit Plan is required for Beneficiary reporters',
+        ):
+            self.service.preview_reporter_derived_fields(
+                'beneficiary',
+                str(self.upg_beneficiary.id),
+            )
+
+        preview = self.service.preview_reporter_derived_fields(
+            'beneficiary',
+            str(self.upg_beneficiary.id),
+            project_id=str(self.upg_project.id),
+            benefit_plan_id=str(self.upg.id),
+        )
+        self.assertEqual(preview.get('project_name'), self.upg_project.name)
+
+        with self.assertRaises(PermissionDenied):
+            self.service.preview_reporter_derived_fields(
+                'beneficiary',
+                str(self.upg_beneficiary.id),
+                benefit_plan_id=str(self.rmep.id),
+            )
+
     def test_no_plan_is_explicit_general_not_first_enrollment(self):
         ticket = self.created_ticket(self.service.create(self.payload()))
         self.assertEqual(ticket.ownership_type, Ticket.OwnershipType.GENERAL)
@@ -255,6 +332,23 @@ class TicketCreationBenefitPlanAccessTest(TestCase):
         self.assertNotIn('project_name', ticket.json_ext or {})
         self.assertNotIn('days_worked', ticket.json_ext or {})
         self.assertNotIn('paid', ticket.json_ext or {})
+
+    def test_general_ticket_update_cannot_add_beneficiary_reporter(self):
+        ticket = self.created_ticket(self.service.create(self.payload()))
+
+        with self.assertRaisesMessage(
+            ValidationError,
+            'Benefit Plan is required for Beneficiary reporters',
+        ):
+            self.service.update({
+                'id': ticket.id,
+                'reporter_type': 'beneficiary',
+                'reporter_id': str(self.upg_beneficiary.id),
+            })
+
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.ownership_type, Ticket.OwnershipType.GENERAL)
+        self.assertEqual(ticket.reporter_id, str(self.individual.id))
 
     def test_unregistered_reporter_supports_general_and_programme(
         self,
@@ -298,4 +392,18 @@ class TicketCreationBenefitPlanAccessTest(TestCase):
         ticket = self.created_ticket(self.service.create(self.payload()))
         self.assertEqual(ticket.ownership_type, Ticket.OwnershipType.UNKNOWN)
         self.assertIsNone(ticket.benefit_plan_id)
-        self.assertEqual(ticket.json_ext.get('project_name'), self.upg.name)
+        self.assertEqual(
+            ticket.json_ext.get('project_name'),
+            self.upg_project.name,
+        )
+
+    def test_feature_disabled_allows_beneficiary_without_benefit_plan(self):
+        SocialProtectionConfig.enable_benefit_plan_access_control = False
+        ticket = self.created_ticket(self.service.create(self.payload(
+            reporter_type='beneficiary',
+            reporter_id=str(self.upg_beneficiary.id),
+        )))
+
+        self.assertEqual(ticket.ownership_type, Ticket.OwnershipType.UNKNOWN)
+        self.assertIsNone(ticket.benefit_plan_id)
+        self.assertEqual(ticket.reporter_id, str(self.upg_beneficiary.id))

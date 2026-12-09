@@ -88,6 +88,10 @@ def resolve_grievance_ownership(
 
     ownership = _ownership_values()
     if not benefit_plan_id:
+        if getattr(reporter_type, "model", "") == "beneficiary":
+            raise ValidationError(
+                "A Benefit Plan is required for Beneficiary reporters."
+            )
         if not can_access_general_grievances(user):
             raise PermissionDenied("General grievance access is required.")
         if project_id or group_beneficiary_id:
