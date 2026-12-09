@@ -102,6 +102,29 @@ class ReporterNameExportPatchTest(SimpleTestCase):
         self.assertEqual(data.iloc[1]['reporter_name'], '[Restricted]')
         self.assertTrue(all(isna(data.iloc[1][field]) for field in ('status', 'json_ext__national_id', 'priority')))
 
+    def test_masks_restricted_fields_without_reporter_name(self):
+        tickets = [SimpleNamespace(id=1, version=1), SimpleNamespace(id=2, version=1)]
+        requested = ['status', 'json_ext', 'priority']
+        with patch.object(
+            TicketGQLType,
+            '_should_restrict_field',
+            side_effect=lambda field, ticket, info: ticket.id == 2,
+        ):
+            fields, patches = Query.prepare_export('tickets', tickets, requested, object())
+            data = DataFrame(
+                [
+                    ['OPEN', {'national_id': 'A', 'unregistered_reporter': {'first_name': 'Jane'}}, 'High', 1, 1],
+                    ['OPEN', {'national_id': 'B', 'unregistered_reporter': {'first_name': 'Private'}}, 'High', 2, 1],
+                ],
+                columns=fields,
+            )
+            for export_patch in patches:
+                data = export_patch(data)
+        self.assertEqual(list(data.columns), ['status', 'priority', 'national_id'])
+        self.assertEqual(data.iloc[0].tolist(), ['OPEN', 'High', 'A'])
+        self.assertTrue(all(isna(data.iloc[1][field]) for field in ('status', 'priority', 'national_id')))
+        self.assertNotIn('unregistered_reporter.first_name', data.columns)
+
 
 class TicketExportTest(TestCase):
 
