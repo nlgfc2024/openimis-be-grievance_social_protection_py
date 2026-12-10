@@ -12,6 +12,7 @@ from core.gql.export_mixin import ExportableQueryMixin
 from core.utils import append_validity_filter
 from .apps import MODULE_NAME
 from .access_control import GrievanceAccessControl
+from .benefit_plan_access import filter_tickets_by_benefit_plan_access
 
 from .gql_queries import (
     TicketGQLType, CommentGQLType, GrievanceTypeConfigurationGQLType,
@@ -132,6 +133,7 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
     grievance_reporter_derived_fields = graphene.JSONString(
         reporter_type=graphene.String(required=True),
         reporter_id=graphene.String(required=True),
+        benefit_plan_id=graphene.UUID(required=False),
         project_id=graphene.String(required=False),
         group_beneficiary_id=graphene.String(required=False),
     )
@@ -147,7 +149,8 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
         if not (user_associated_with_ticket(user) or user.has_perms(TicketConfig.gql_query_comments_perms)):
             raise PermissionDenied(_("Unauthorized"))
 
-        return gql_optimizer.query(Comment.objects.all(), info)
+        query = Comment.get_queryset(Comment.objects.all(), user)
+        return gql_optimizer.query(query, info)
 
     def resolve_ticket_details(self, info, **kwargs):
         if not info.context.user.has_perms(TicketConfig.gql_query_tickets_perms):
@@ -155,9 +158,18 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
         query = Ticket.objects.filter(*append_validity_filter(**kwargs)).all().order_by('title')
 
-        # Apply category and flag permission filtering
-        query = GrievanceAccessControl.filter_ticket_queryset(query, info.context.user)
-        query = GrievanceAccessControl.apply_view_scope(query, info.context.user)
+        query = GrievanceAccessControl.filter_ticket_queryset(
+            query,
+            info.context.user,
+        )
+        query = GrievanceAccessControl.apply_view_scope(
+            query,
+            info.context.user,
+        )
+        query = filter_tickets_by_benefit_plan_access(
+            query,
+            info.context.user,
+        )
 
         return gql_optimizer.query(query, info)
 
@@ -185,9 +197,18 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
         else:
             query = model.objects.filter(*filters, is_deleted=False).all()
 
-        # Apply category and flag permission filtering
-        query = GrievanceAccessControl.filter_ticket_queryset(query, info.context.user)
-        query = GrievanceAccessControl.apply_view_scope(query, info.context.user)
+        query = GrievanceAccessControl.filter_ticket_queryset(
+            query,
+            info.context.user,
+        )
+        query = GrievanceAccessControl.apply_view_scope(
+            query,
+            info.context.user,
+        )
+        query = filter_tickets_by_benefit_plan_access(
+            query,
+            info.context.user,
+        )
 
         custom_filters = kwargs.get("customFilters")
         if custom_filters:
@@ -221,9 +242,18 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
 
         query = Ticket.objects.filter(*filters).all()
 
-        # Apply category and flag permission filtering
-        query = GrievanceAccessControl.filter_ticket_queryset(query, info.context.user)
-        query = GrievanceAccessControl.apply_view_scope(query, info.context.user)
+        query = GrievanceAccessControl.filter_ticket_queryset(
+            query,
+            info.context.user,
+        )
+        query = GrievanceAccessControl.apply_view_scope(
+            query,
+            info.context.user,
+        )
+        query = filter_tickets_by_benefit_plan_access(
+            query,
+            info.context.user,
+        )
 
         return gql_optimizer.query(query, info)
 
@@ -240,14 +270,25 @@ class Query(ExportableQueryMixin, graphene.ObjectType):
         return GrievanceTypeConfigurationGQLType()
 
     def resolve_grievance_reporter_derived_fields(
-        self, info, reporter_type, reporter_id, project_id=None, group_beneficiary_id=None, **kwargs,
+        self,
+        info,
+        reporter_type,
+        reporter_id,
+        benefit_plan_id=None,
+        project_id=None,
+        group_beneficiary_id=None,
+        **kwargs,
     ):
         user = info.context.user
         if isinstance(user, AnonymousUser) or not user.has_perms(TicketConfig.gql_query_tickets_perms):
             raise PermissionDenied(_("unauthorized"))
         from .services import TicketService
         return TicketService(user).preview_reporter_derived_fields(
-            reporter_type, reporter_id, project_id, group_beneficiary_id,
+            reporter_type,
+            reporter_id,
+            project_id=project_id,
+            group_beneficiary_id=group_beneficiary_id,
+            benefit_plan_id=benefit_plan_id,
         )
 
 
