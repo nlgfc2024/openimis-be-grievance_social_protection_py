@@ -97,3 +97,23 @@ class TicketReportFieldsTest(TestCase):
             self.assertEqual(status_label('IN_PROGRESS'), 'In progress')
             self.assertEqual(status_label('REFERRED'), 'Referred')
 
+
+    def test_open_follows_the_configured_terminal_statuses(self):
+        from grievance_social_protection.apps import TicketConfig
+
+        ticket = self._ticket('Updates > Replacement (upcoming phase)')
+        statuses = [{'code': 'RESOLVED', 'label': 'Resolved'}, {'code': 'CLOSED', 'label': 'Closed', 'terminal': True}]
+        with patch.object(TicketConfig, 'ticket_statuses', statuses):
+            self.assertTrue(ticket_fields(ticket)['open'])
+            Ticket.objects.filter(pk=ticket.pk).update(status='CLOSED')
+            ticket.refresh_from_db()
+            self.assertFalse(ticket_fields(ticket)['open'])
+
+    def test_days_to_resolve_matches_the_ticket_list_duration(self):
+        from grievance_social_protection.gql_queries import TicketGQLType
+
+        resolved = self._ticket('Updates > Replacement (upcoming phase)', resolved_date='2026-12-11')
+        self.assertEqual(ticket_fields(resolved)['days_to_resolve'], TicketGQLType._compute_duration_days(resolved))
+
+        unresolved = self._ticket('Updates > Replacement (upcoming phase)')
+        self.assertIsNone(ticket_fields(unresolved)['days_to_resolve'])
