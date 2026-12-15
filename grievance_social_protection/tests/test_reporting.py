@@ -58,7 +58,8 @@ class TicketReportFieldsTest(TestCase):
         fields = ticket_fields(self._ticket('Updates > Replacement (upcoming phase)', resolved_date='2026-12-11'))
 
         self.assertEqual(fields['benefit_plan'], {'code': 'GRVPH', 'name': 'Grievance phase'})
-        self.assertEqual((fields['category_group'], fields['case_category']), ('Updates', 'Replacement (upcoming phase)'))
+        self.assertEqual((fields['category_group'], fields['case_category']),
+                         ('Updates', 'Replacement (upcoming phase)'))
         self.assertEqual((fields['open'], fields['was_referred'], fields['referred_to']), (False, True, 'Police'))
         self.assertEqual(fields['status_label'], 'Resolved')
         self.assertEqual((fields['date_launched'], fields['resolved_date'], fields['days_to_resolve']),
@@ -67,7 +68,8 @@ class TicketReportFieldsTest(TestCase):
                          ('GRV-R', 'GRV-V'))
         self.assertEqual((fields['micro_catchment'], fields['project_name']), ('MC1', 'Terraces'))
         self.assertFalse(fields['restricted'])
-        self.assertEqual(fields['reporter'], {'name': 'Ann Phiri', 'national_id': 'NID1', 'form_number': 'F-1'})
+        # Known by form number only: no name or National ID
+        self.assertEqual(fields['reporter'], {'form_number': 'F-1'})
         self.assertEqual((fields['description'], fields['resolution_text']), ('Worker moved away', 'Replaced'))
 
     def test_a_restricted_ticket_is_counted_without_personal_details_or_text(self):
@@ -79,16 +81,6 @@ class TicketReportFieldsTest(TestCase):
         self.assertIsNone(fields['reporter'])
         self.assertEqual((fields['description'], fields['resolution_text']), (None, None))
 
-    def test_an_unregistered_reporter_is_named_from_the_ticket(self):
-        ticket = self._ticket('Updates > Replacement (upcoming phase)',
-                              unregistered_reporter={'first_name': 'Ben', 'last_name': 'Banda', 'national_id': 'NID2'},
-                              national_id=None)
-        Ticket.objects.filter(pk=ticket.pk).update(reporter_id=None, reporter_type=None)
-        ticket.refresh_from_db()
-
-        self.assertEqual(ticket_fields(ticket)['reporter'],
-                         {'name': 'Ben Banda', 'national_id': 'NID2', 'form_number': 'F-1'})
-
     def test_status_labels_follow_the_grievance_settings(self):
         from grievance_social_protection.apps import TicketConfig
         from grievance_social_protection.reporting import status_label
@@ -96,7 +88,6 @@ class TicketReportFieldsTest(TestCase):
         with patch.object(TicketConfig, 'ticket_statuses', [{'code': 'IN_PROGRESS', 'label': 'In progress'}]):
             self.assertEqual(status_label('IN_PROGRESS'), 'In progress')
             self.assertEqual(status_label('REFERRED'), 'Referred')
-
 
     def test_open_follows_the_configured_terminal_statuses(self):
         from grievance_social_protection.apps import TicketConfig
