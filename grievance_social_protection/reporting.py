@@ -4,16 +4,14 @@ rules can be tested.
 Dashboard users don't need grievance rights to read the index, so a restricted ticket (its category or a flag has
 access restrictions, e.g. SEA/SH) is indexed for counting only: no reporter details, description or resolution.
 """
-from datetime import date
-
 from location.models import Location
 from social_protection.reporting import location_levels
 
 from grievance_social_protection.access_control import GrievanceAccessControl
 from grievance_social_protection.apps import CATEGORY_SEPARATOR, TicketConfig
 from grievance_social_protection.models import Ticket
-
-CLOSED_STATUSES = (Ticket.TicketStatus.RESOLVED, Ticket.TicketStatus.CLOSED)
+from grievance_social_protection.util import duration_days, resolved_date
+from grievance_social_protection.validations import is_terminal_status
 
 
 def is_restricted(ticket):
@@ -29,17 +27,6 @@ def status_label(status):
         if isinstance(configured, dict) and configured.get("code") == status and configured.get("label"):
             return configured["label"]
     return Ticket.TicketStatus(status).label if status in Ticket.TicketStatus.values else status
-
-
-def _date(value):
-    if not value:
-        return None
-    if isinstance(value, date):
-        return value
-    try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return None
 
 
 def _reporter(ticket, json_ext):
@@ -63,7 +50,6 @@ def ticket_fields(ticket):
     place = Location.objects.filter(code=json_ext.get("location_code"), validity_to__isnull=True) \
         .select_related("parent__parent__parent").first() if json_ext.get("location_code") else None
     created = ticket.date_created.date() if ticket.date_created else None
-    resolved = _date(json_ext.get("resolved_date"))
     return {
         "benefit_plan": {"code": ticket.benefit_plan.code, "name": ticket.benefit_plan.name}
         if ticket.benefit_plan_id else None,
@@ -71,12 +57,13 @@ def ticket_fields(ticket):
         "category_group": path[0] or None,
         "case_category": path[-1] or None,
         "status_label": status_label(ticket.status),
-        "open": ticket.status not in CLOSED_STATUSES,
+        # Open until a status the grievance settings mark terminal, as the resolved date is set
+        "open": not is_terminal_status(ticket.status),
         "was_referred": bool(json_ext.get("was_referred")),
         "referred_to": json_ext.get("referred_to"),
         "date_launched": created,
-        "resolved_date": resolved,
-        "days_to_resolve": (resolved - created).days if resolved and created else None,
+        "resolved_date": resolved_date(ticket),
+        "days_to_resolve": duration_days(ticket),
         "location": location_levels(place),
         "district_name": json_ext.get("district_name"),
         "micro_catchment": json_ext.get("micro_catchment"),
