@@ -23,6 +23,7 @@ from grievance_social_protection.validations import (
     validate_wage_amount,
     validate_status_transition,
     validate_partial_wages_workflow,
+    runs_partial_wages_workflow,
     is_terminal_status,
     parse_resolution_time
 )
@@ -1179,8 +1180,8 @@ class TicketService(BaseService):
     def _apply_partial_wages_workflow(self, obj_data, existing_ticket=None):
         """
         Validate the maker-checker precondition before save: if the
-        category's workflow requires an amount and the ticket is moving to a
-        terminal status, wage_amount must be present. The actual tasks_management approval task is
+        category's workflow requires an amount and the ticket is being
+        resolved, wage_amount must be present. The actual tasks_management approval task is
         created post-save (_create_partial_wages_task_if_needed), once the
         ticket has a real pk to attach as the task's entity.
         """
@@ -1213,9 +1214,7 @@ class TicketService(BaseService):
             return
 
         workflow = self._get_category_workflow(ticket.category)
-        if not workflow or not workflow.get('maker_checker'):
-            return
-        if not is_terminal_status(ticket.status):
+        if not runs_partial_wages_workflow(workflow, ticket.status):
             return
         if self._has_existing_partial_wages_task(ticket):
             return
