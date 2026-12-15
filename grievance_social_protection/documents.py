@@ -61,8 +61,9 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
     @registry.register_document
     class TicketReportDocument(BaseSyncDocument):
         """A grievance for the PWP reports: Phase, case category, status, referral, dates and place. Restricted
-        tickets (e.g. SEA/SH) are indexed for counting only, without reporter details, description or resolution."""
-        DASHBOARD_NAME = 'Grievances report'
+        tickets (e.g. SEA/SH) are indexed for counting only, without the reporter's form number, description or
+        resolution."""
+        DASHBOARD_NAME = 'Grievance'
 
         code = opensearch_fields.KeywordField()
         status = opensearch_fields.KeywordField()
@@ -89,10 +90,7 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
         project_name = opensearch_fields.KeywordField()
         hotspot_name = opensearch_fields.KeywordField()
         restricted = opensearch_fields.BooleanField()
-        reporter = opensearch_fields.ObjectField(properties={
-            'name': opensearch_fields.KeywordField(), 'national_id': opensearch_fields.KeywordField(),
-            'form_number': opensearch_fields.KeywordField(),
-        })
+        reporter = opensearch_fields.ObjectField(properties={'form_number': opensearch_fields.KeywordField()})
         description = opensearch_fields.TextField()
         resolution_text = opensearch_fields.TextField()
 
@@ -133,9 +131,8 @@ if 'opensearch_reports' in apps.app_configs and not is_unit_test_env:
     def _prepare(field):
         return lambda self, instance: self._report_fields(instance)[field]
 
-    for _field in ('benefit_plan', 'category', 'category_group', 'case_category', 'status_label', 'open', 'was_referred',
-                   'referred_to', 'date_launched', 'resolved_date', 'days_to_resolve', 'location', 'district_name',
-                   'micro_catchment', 'project_name', 'hotspot_name', 'restricted', 'reporter', 'description',
-                   'resolution_text'):
+    for _field in ('benefit_plan', 'category', 'category_group', 'case_category', 'status_label', 'open',
+                   'was_referred', 'referred_to', 'date_launched', 'resolved_date', 'days_to_resolve', 'location',
+                   'district_name', 'micro_catchment', 'project_name', 'hotspot_name', 'restricted', 'reporter',
+                   'description', 'resolution_text'):
         setattr(TicketReportDocument, f'prepare_{_field}', _prepare(_field))
-
