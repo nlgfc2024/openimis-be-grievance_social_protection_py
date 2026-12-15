@@ -1,8 +1,9 @@
 """Report fields of a grievance (ticket), indexed for the OpenSearch dashboards. Kept apart from documents.py so the
 rules can be tested.
 
-Dashboard users don't need grievance rights to read the index, so a restricted ticket (its category or a flag has
-access restrictions, e.g. SEA/SH) is indexed for counting only: no reporter details, description or resolution.
+Dashboard users don't need grievance rights to read the index, and it isn't limited by district or Phase, so the
+reporter is known by form number only (no name or National ID). A restricted ticket (its category or a flag has
+access restrictions, e.g. SEA/SH) is indexed for counting only: no form number, description or resolution.
 """
 from location.models import Location
 from social_protection.reporting import location_levels
@@ -27,19 +28,6 @@ def status_label(status):
         if isinstance(configured, dict) and configured.get("code") == status and configured.get("label"):
             return configured["label"]
     return Ticket.TicketStatus(status).label if status in Ticket.TicketStatus.values else status
-
-
-def _reporter(ticket, json_ext):
-    """Name, National ID and form number of whoever raised the grievance (a registered person or not)."""
-    person = ticket.reporter if ticket.reporter_id else None
-    unregistered = json_ext.get("unregistered_reporter") or {}
-    first = getattr(person, "first_name", None) or unregistered.get("first_name")
-    last = getattr(person, "last_name", None) or unregistered.get("last_name")
-    return {
-        "name": " ".join(part for part in (first, last) if part) or None,
-        "national_id": json_ext.get("national_id") or unregistered.get("national_id"),
-        "form_number": json_ext.get("form_number"),
-    }
 
 
 def ticket_fields(ticket):
@@ -70,7 +58,7 @@ def ticket_fields(ticket):
         "project_name": json_ext.get("project_name"),
         "hotspot_name": json_ext.get("hotspot_name"),
         "restricted": restricted,
-        "reporter": None if restricted else _reporter(ticket, json_ext),
+        "reporter": None if restricted else {"form_number": json_ext.get("form_number")},
         "description": None if restricted else ticket.description,
         "resolution_text": None if restricted else ticket.resolution,
     }
