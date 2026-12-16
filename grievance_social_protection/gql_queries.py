@@ -21,7 +21,7 @@ from .models import Ticket, Comment
 from .access_control import GrievanceAccessControl
 
 from core import prefix_filterset, ExtendedConnection
-from .util import model_obj_to_json
+from .util import duration_days, model_obj_to_json, resolved_date
 from .validations import user_associated_with_ticket
 
 logger = logging.getLogger(__name__)
@@ -195,22 +195,11 @@ class TicketGQLType(DjangoObjectType):
 
     @staticmethod
     def _resolved_date(root):
-        """Parse the resolved_date stored in json_ext (ISO string), or None."""
-        resolved_date_str = (root.json_ext or {}).get('resolved_date')
-        if not resolved_date_str:
-            return None
-        try:
-            return date.fromisoformat(resolved_date_str)
-        except (TypeError, ValueError):
-            return None
+        return resolved_date(root)
 
     @classmethod
     def _compute_duration_days(cls, root):
-        if not root.date_created:
-            return None
-        created = root.date_created.date() if hasattr(root.date_created, 'date') else root.date_created
-        end = cls._resolved_date(root) or date.today()
-        return (end - created).days
+        return duration_days(root, date.today())
 
     @classmethod
     def _compute_sla_state(cls, root):
