@@ -171,15 +171,18 @@ def is_terminal_status(status):
     )
 
 
+def runs_partial_wages_workflow(workflow, status):
+    """True if a maker-checker workflow applies: only on resolving, not on closing as invalid."""
+    return bool(workflow and workflow.get('maker_checker')) and status == Ticket.TicketStatus.RESOLVED
+
+
 def validate_partial_wages_workflow(workflow, new_status, wage_amount):
     """
     Validates the maker-checker precondition: when a category's
     workflow requires an amount (workflow.requires_amount) and the ticket is
-    moving to a terminal status, wage_amount must be present.
+    being resolved, wage_amount must be present.
     """
-    if not workflow or not workflow.get('maker_checker'):
-        return None
-    if not is_terminal_status(new_status):
+    if not runs_partial_wages_workflow(workflow, new_status):
         return None
     if workflow.get('requires_amount') and wage_amount is None:
         return {"message": _("validations.TicketValidation.validate_partial_wages_workflow.wage_amount_required")}
